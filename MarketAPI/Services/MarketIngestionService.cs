@@ -1,5 +1,6 @@
 
 using MarketAPI.Data;
+using MarketAPI.Diagnostics;
 using MarketAPI.Enums;
 using MarketAPI.Models;
 using Microsoft.Data.Sqlite;
@@ -35,6 +36,7 @@ public sealed class MarketIngestionService
     private readonly IMemoryCache _cache;
     private readonly IHostEnvironment _environment;
     private readonly IConfiguration _configuration;
+    private readonly OperationalMonitor _diagnostics;
     private readonly ILogger<MarketIngestionService> _logger;
 
     public MarketIngestionService(
@@ -45,6 +47,7 @@ public sealed class MarketIngestionService
         IMemoryCache cache,
         IHostEnvironment environment,
         IConfiguration configuration,
+        OperationalMonitor diagnostics,
         ILogger<MarketIngestionService> logger)
     {
         _wiki = wiki;
@@ -54,13 +57,31 @@ public sealed class MarketIngestionService
         _cache = cache;
         _environment = environment;
         _configuration = configuration;
+        _diagnostics = diagnostics;
         _logger = logger;
     }
 
     public async Task<MarketIngestionResult> IngestAsync(
         CancellationToken ct = default)
     {
-        
+        var attempt = _diagnostics.StartCollection();
+        MarketIngestionResult result;
+        try
+        {
+            result = await IngestCoreAsync(attempt, ct);
+        }
+        catch (Exception ex)
+        {
+            _diagnostics.FinishCollection(attempt, null, ex, ct);
+            throw;
+        }
+
+        _diagnostics.FinishCollection(attempt, result, null, ct);
+        return result;
+    }
+
+    private async Task<MarketIngestionResult> IngestCoreAsync(CollectionAttempt attempt, CancellationToken ct)
+    {
         var totalTimer = Stopwatch.StartNew();
         var fetchTimer = Stopwatch.StartNew();
 
@@ -72,6 +93,7 @@ public sealed class MarketIngestionService
             .ToHashSetAsync(ct);
 
         List<WikiItemDto>? items = null;
+        attempt.Operation = "FetchWikiData";
 
         // Refresh mapping on first startup, after cache expiration,
         // or when the database has no item metadata.
@@ -91,9 +113,9 @@ public sealed class MarketIngestionService
                         "Wiki mapping response was empty.");
                 }
 
-                _logger.LogInformation(
+                LogCollectionOutcome(() => _logger.LogInformation(
                     "Fetched {Count} Wiki item definitions.",
-                    items.Count);
+                    items.Count));
             }
             catch (Exception ex)
                 when (!ct.IsCancellationRequested &&
@@ -101,11 +123,10 @@ public sealed class MarketIngestionService
             {
                 // Metadata refresh failure is nonfatal when we
                 // already have item definitions in SQLite.
-                _logger.LogWarning(
-                    ex,
+                LogCollectionOutcome(() => _logger.LogWarning(
                     "Wiki metadata refresh failed. " +
-                    "Continuing with {Count} existing items.",
-                    knownItemIds.Count);
+                    "Continuing with {Count} existing items. Category={ErrorCategory}",
+                    knownItemIds.Count, DiagnosticError.Classify(ex, ct).Category));
 
                 // Try mapping again after a short cooldown.
                 // Do not keep requesting it every five minutes
@@ -149,9 +170,11 @@ public sealed class MarketIngestionService
 
         // Prevent our own ingestion/retention jobs from
         // attempting simultaneous writes in this process.
+        attempt.Operation = "WaitForDatabaseWriter";
         return await _coordinator.ExecuteAsync(
             async token =>
             {
+                attempt.Operation = "SynchronizeMetadata";
                 var collectedAtUtc = DateTime.UtcNow;
                 var metadataTimer = Stopwatch.StartNew();
 
@@ -169,10 +192,10 @@ public sealed class MarketIngestionService
                 }
                 else
                 {
-                    _logger.LogDebug(
+                    LogCollectionOutcome(() => _logger.LogDebug(
                         "Metadata synchronization skipped; " +
                         "using {Count} existing item IDs.",
-                        knownItemIds.Count);
+                        knownItemIds.Count));
                 }
 
                 metadataTimer.Stop();
@@ -205,15 +228,19 @@ public sealed class MarketIngestionService
                 int affected;
                 try
                 {
+                    attempt.Operation = "BeginCollectionTransaction";
                     // Dispose and roll back any uncommitted writes before
                     // releasing the coordinator's write lock.
                     await using var transaction =
                         await _db.Database.BeginTransactionAsync(token);
                     var sqliteTransaction = (SqliteTransaction)transaction.GetDbTransaction();
 
+                    attempt.Operation = "InsertBatch";
                     _db.MarketCollectionBatches.Add(batch);
                     await _db.SaveChangesAsync(token);
+                    attempt.BatchId = batch.Id;
 
+                    attempt.Operation = "InsertSnapshots";
                     foreach (var snapshot in snapshots)
                         snapshot.CollectionBatchId = batch.Id;
                     snapshotTimer.Start();
@@ -225,6 +252,7 @@ public sealed class MarketIngestionService
                     if (_environment.IsDevelopment() &&
                         _configuration.GetValue<bool>("MarketCollector:SimulateFailureAfterSnapshots"))
                     {
+                        attempt.Operation = "SimulatedFailureAfterSnapshots";
                         LogCollectionOutcome(() => _logger.LogWarning(
                             "Simulating market ingestion failure after snapshot insertion for batch {BatchId}.",
                             batch.Id));
@@ -232,6 +260,7 @@ public sealed class MarketIngestionService
                             "Simulated market ingestion failure after snapshot insertion.");
                     }
 
+                    attempt.Operation = "UpsertAggregates";
                     aggregateTimer.Start();
                     affected = await _writer
                         .UpsertAggregatesAsync(sqliteTransaction, aggregates, token);
@@ -240,20 +269,14 @@ public sealed class MarketIngestionService
                     batch.CompletedAtUtc = DateTime.UtcNow;
                     batch.ItemsCollected = inserted;
 
+                    attempt.Operation = "CompleteBatch";
                     await _db.SaveChangesAsync(token);
+                    attempt.Operation = "CommitCollection";
                     await transaction.CommitAsync(token);
                 }
-                catch (Exception ex)
+                catch
                 {
                     _db.Entry(batch).State = EntityState.Detached;
-                    LogCollectionOutcome(() => _logger.Log(
-                        ex is OperationCanceledException && token.IsCancellationRequested
-                            ? LogLevel.Information : LogLevel.Error,
-                        ex,
-                        "Market collection transaction raised an exception for attempt started at " +
-                        "{StartedAtUtc} (batch ID {BatchId}).",
-                        collectedAtUtc,
-                        batch.Id));
                     throw;
                 }
 
@@ -371,12 +394,12 @@ public sealed class MarketIngestionService
         if (added > 0 || updated > 0)
             await _db.SaveChangesAsync(ct);
 
-        _logger.LogInformation(
+        LogCollectionOutcome(() => _logger.LogInformation(
             "Metadata synchronization: {Added} added, " +
             "{Updated} updated, {Unchanged} unchanged.",
             added,
             updated,
-            items.Count - added - updated);
+            items.Count - added - updated));
     }
 
     private static List<MarketPriceSnapshot> BuildSnapshots(

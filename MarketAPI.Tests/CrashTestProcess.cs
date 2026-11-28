@@ -1,4 +1,5 @@
 using MarketAPI.Data;
+using MarketAPI.Diagnostics;
 using MarketAPI.Enums;
 using MarketAPI.Services;
 using Microsoft.Data.Sqlite;
@@ -25,11 +26,18 @@ internal static class CrashTestProcess
             return 2;
 
         await using var host = new IngestionHost(databasePath);
+        var recorder = host.Services.GetRequiredService<FlightRecorder>();
+        await recorder.StartAsync();
         try
         {
             if (operation == "--recover-collection")
             {
+                Assert.NotNull(recorder.Previous);
+                Assert.NotEqual(recorder.Instance.InstanceId, recorder.Previous.InstanceId);
+                Assert.Equal(FlightEventKind.Startup, recorder.Previous.LastLifecycleEvent);
+                Assert.Equal("NoGracefulShutdownRecorded", recorder.Previous.Assessment);
                 await RecoverCollectionAsync(host);
+                await recorder.StopAsync(graceful: true);
                 return 0;
             }
 

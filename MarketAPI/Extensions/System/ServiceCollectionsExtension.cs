@@ -1,5 +1,6 @@
 using System.Text;
 using MarketAPI.Data;
+using MarketAPI.Diagnostics;
 using MarketAPI.Options;
 using Microsoft.EntityFrameworkCore;
 using System.Security.Claims;
@@ -16,6 +17,7 @@ public static class ServiceCollectionExtensions
         // Scheduled background operations
         services.AddHostedService<MarketCollectionWorker>();
         services.AddHostedService<MarketRetentionWorker>();
+        services.AddHostedService<SqliteMaintenanceWorker>();
 
 
         services.AddScoped<MarketIngestionService>();
@@ -29,6 +31,9 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<SqliteMaintenanceService>();
         services.AddSingleton<DatabaseWriteCoordinator>();
         services.AddSingleton<SqliteMarketBulkWriter>();
+        services.AddSingleton(TimeProvider.System);
+        services.AddSingleton<FlightRecorder>();
+        services.AddSingleton<OperationalMonitor>();
 
         services.AddScoped<MarketAnalyticsService>();
         
@@ -53,11 +58,10 @@ public static class ServiceCollectionExtensions
     {
         services.AddSingleton<SqlitePragmaInterceptor>();
         
-        var marketSupportConnection = config.GetConnectionString("MarketDb")
-            ?? throw new InvalidOperationException("Connection string 'MarketDb' was not found.");
-
         services.AddDbContextFactory<MarketDbContext>((sp, options) =>
         {
+            var marketSupportConnection = config.GetConnectionString("MarketDb")
+                ?? throw new InvalidOperationException("Connection string 'MarketDb' was not found.");
             options.UseSqlite(marketSupportConnection);
 
             options.AddInterceptors(
@@ -89,6 +93,9 @@ public static class ServiceCollectionExtensions
 
         services.Configure<MarketCollectorOptions>(
             config.GetSection("MarketCollector"));
+
+        services.Configure<SqliteMaintenanceOptions>(
+            config.GetSection("SqliteMaintenance"));
 
         return services;
     }

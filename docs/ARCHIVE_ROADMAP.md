@@ -245,6 +245,43 @@
 
 ### Phase 7 — Archive-aware retention (DESTRUCTIVE; NOT STARTED)
 
+#### Mission 003 release boundary and proposed design
+
+Passes 1–4 provide a consistent working copy, selective extraction, local
+publication, and integrity and interrupted-publication checks. A local export
+has a checksum and manifest and can be inspected independently. The ledger
+is durable in SQLite across application restarts. It records the source ID
+and per-stream ranges, but it is on the same database and currently does not
+prove off-device availability. Snapshot coverage uses ID boundaries
+`(startId, endId]`. Five-minute and hourly aggregate streams use UTC bucket
+intervals `[start, end)`. This is stream coverage, with no per-item deletion
+entitlement. Local export and structural continuity do not authorize cleanup.
+
+Before enabling any deletion in a separately approved mission:
+
+1. Anchor each stream to a known source generation and starting boundary. Add
+   a database-enforced single unfinished export per generation. Define the
+   policy for empty intervals, late arrivals, corrections, and restored forks.
+2. Transfer the database and manifest to independent durable storage, verify
+   checksums, row counts and ranges at the destination, and persist a receipt
+   outside the source database. Test restore from the destination into an
+   empty disposable database, including item and batch references.
+3. Advance one contiguous committed cursor per stream in a transaction that
+   checks source generation, destination receipt, manifest identity, prior
+   cursor, overlaps, and gaps. Do not derive eligibility from MAX endpoints.
+   Finalize or version mutable aggregate buckets so a later correction cannot
+   silently invalidate committed coverage.
+4. Keep a separate audited deletion cursor. Dry-run exact candidate identities
+   and validate checksums and restorable coverage before authorization. After
+   explicit approval, take a current verified backup and delete only small
+   bounded sets of proven archived identities under the write coordinator.
+   Transactionally advance the cursor with each set. Preserve referenced batch
+   and item metadata and fail closed on any source or artifact discrepancy.
+
+No transfer receipt, production commitment lifecycle, end-to-end restore, or
+cleanup cursor is implemented in Mission 003. The existing retention guard
+continues to reject destructive retention.
+
 - [ ] Keep deletion feature gated separately from `Committed` and disabled by default.
 - [ ] Require destination verification, contiguous per-stream commitment, source-lineage safety and validated cleanup cursor.
 - [ ] Preserve the latest per-item snapshot dedup baseline independently from old snapshots.

@@ -1,4 +1,6 @@
 using MarketAPI.Data;
+using MarketAPI.Diagnostics;
+using Microsoft.EntityFrameworkCore;
 
 namespace MarketAPI.Extensions.System;
 
@@ -30,6 +32,9 @@ public static class AppBuilderExtensions
             app.Services,
             connectionString,
             ct);
+
+        await app.Services.GetRequiredService<OperationalMonitor>().VerifyPriorCollectionAsync(
+            app.Services.GetRequiredService<IDbContextFactory<MarketDbContext>>(), ct);
 
         return app;
     }

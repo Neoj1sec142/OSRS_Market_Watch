@@ -45,11 +45,13 @@ internal sealed class IngestionHost : IAsyncDisposable
     public ConfigurationManager Configuration { get; } = new();
     public TestEnvironment Environment { get; } = new();
     public TestLogs Logs { get; } = new();
+    public AdjustableClock Clock { get; } = new();
     public long Price { get; set; } = 120;
     public long AggregatePrice { get; set; } = 115;
 
     public IngestionHost(string path)
     {
+        Environment.ContentRootPath = Path.GetDirectoryName(path)!;
         _connectionString = new SqliteConnectionStringBuilder
         {
             DataSource = path,
@@ -64,6 +66,7 @@ internal sealed class IngestionHost : IAsyncDisposable
         services.AddLogging(logging => logging.AddProvider(Logs));
         services.AddDataStores(Configuration);
         services.AddRequiredServices();
+        services.AddSingleton<TimeProvider>(Clock);
         services.AddAppSettings(Configuration);
         services.AddHttpClient<OsrsWikiClient>()
             .ConfigurePrimaryHttpMessageHandler(() => new WikiHandler(this));
@@ -103,6 +106,14 @@ internal sealed class IngestionHost : IAsyncDisposable
             });
         }
     }
+}
+
+internal sealed class AdjustableClock : TimeProvider
+{
+    private long _offsetTicks;
+
+    public void Advance(TimeSpan offset) => Interlocked.Add(ref _offsetTicks, offset.Ticks);
+    public override DateTimeOffset GetUtcNow() => DateTimeOffset.UtcNow.AddTicks(Interlocked.Read(ref _offsetTicks));
 }
 
 internal sealed class TestEnvironment : IWebHostEnvironment

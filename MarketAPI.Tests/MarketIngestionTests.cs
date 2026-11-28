@@ -112,7 +112,7 @@ public sealed class MarketIngestionTests : IAsyncLifetime
         Host.Configuration[IngestionHost.FaultKey] = "true";
         Host.Logs.BeforeLog = message =>
         {
-            if (message.StartsWith("Simulating market") || message.StartsWith("Market collection transaction"))
+            if (message.StartsWith("Simulating market") || message.StartsWith("CollectionFailed"))
                 throw new InvalidOperationException("Test logging provider failed.");
         };
 

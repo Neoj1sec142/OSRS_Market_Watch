@@ -36,4 +36,21 @@ public sealed class DatabaseWriteCoordinator
             _gate.Release();
         }
     }
+
+    public async Task<T?> TryExecuteAsync<T>(
+        Func<CancellationToken, Task<T>> operation,
+        CancellationToken ct = default) where T : class
+    {
+        if (!await _gate.WaitAsync(0, ct))
+            return null;
+
+        try
+        {
+            return await operation(ct);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
 }
