@@ -1,4 +1,5 @@
 
+using MarketAPI.Enums;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 
@@ -77,6 +78,65 @@ public static class SqliteDatabaseInitializer
 
         await db.Database.ExecuteSqlRawAsync(
             "PRAGMA optimize;", ct);
+
+        var logger = services.GetRequiredService<ILoggerFactory>()
+            .CreateLogger(typeof(SqliteDatabaseInitializer).FullName!);
+        await ReportPotentiallyAbandonedBatchesAsync(db, logger, ct);
+    }
+
+    private static async Task ReportPotentiallyAbandonedBatchesAsync(
+        MarketDbContext db,
+        ILogger logger,
+        CancellationToken ct)
+    {
+        try
+        {
+            // Startup runs before this host begins collection. The age
+            // threshold also gives recent legacy writers time to finish.
+            var cutoffUtc = DateTime.UtcNow.AddHours(-1);
+            var batches = await db.MarketCollectionBatches
+                .AsNoTracking()
+                .Where(batch => batch.Status == CollectionStatus.Running &&
+                    batch.StartedAtUtc < cutoffUtc)
+                .OrderBy(batch => batch.StartedAtUtc)
+                .Select(batch => new
+                {
+                    batch.Id,
+                    batch.StartedAtUtc,
+                    SnapshotCount = db.MarketPriceSnapshots.LongCount(
+                        snapshot => snapshot.CollectionBatchId == batch.Id)
+                })
+                .ToListAsync(ct);
+
+            foreach (var batch in batches)
+            {
+                LogDiagnosticWarning(
+                    logger,
+                    null,
+                    "Potentially abandoned market collection batch {BatchId} " +
+                    "started at {StartedAtUtc:O} with {SnapshotCount} snapshots.",
+                    batch.Id,
+                    DateTime.SpecifyKind(batch.StartedAtUtc, DateTimeKind.Utc),
+                    batch.SnapshotCount);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            LogDiagnosticWarning(logger, ex, "Could not inspect historical running market collection batches.");
+        }
+    }
+
+    private static void LogDiagnosticWarning(
+        ILogger logger, Exception? exception, string message, params object?[] args)
+    {
+        try
+        {
+            logger.LogWarning(exception, message, args);
+        }
+        catch (Exception)
+        {
+            // A failing logging provider must not prevent startup.
+        }
     }
 
     private static async Task ExecuteAsync(

@@ -2,7 +2,9 @@
 using MarketAPI.Data;
 using MarketAPI.Enums;
 using MarketAPI.Models;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Caching.Memory;
 using System.Diagnostics;
 
@@ -31,6 +33,8 @@ public sealed class MarketIngestionService
     private readonly SqliteMarketBulkWriter _writer;
     private readonly DatabaseWriteCoordinator _coordinator;
     private readonly IMemoryCache _cache;
+    private readonly IHostEnvironment _environment;
+    private readonly IConfiguration _configuration;
     private readonly ILogger<MarketIngestionService> _logger;
 
     public MarketIngestionService(
@@ -39,6 +43,8 @@ public sealed class MarketIngestionService
         SqliteMarketBulkWriter writer,
         DatabaseWriteCoordinator coordinator,
         IMemoryCache cache,
+        IHostEnvironment environment,
+        IConfiguration configuration,
         ILogger<MarketIngestionService> logger)
     {
         _wiki = wiki;
@@ -46,6 +52,8 @@ public sealed class MarketIngestionService
         _writer = writer;
         _coordinator = coordinator;
         _cache = cache;
+        _environment = environment;
+        _configuration = configuration;
         _logger = logger;
     }
 
@@ -191,86 +199,112 @@ public sealed class MarketIngestionService
                     Status = CollectionStatus.Running
                 };
 
-                _db.MarketCollectionBatches.Add(batch);
-                await _db.SaveChangesAsync(token);
-
+                var snapshotTimer = new Stopwatch();
+                var aggregateTimer = new Stopwatch();
+                int inserted;
+                int affected;
                 try
                 {
+                    // Dispose and roll back any uncommitted writes before
+                    // releasing the coordinator's write lock.
+                    await using var transaction =
+                        await _db.Database.BeginTransactionAsync(token);
+                    var sqliteTransaction = (SqliteTransaction)transaction.GetDbTransaction();
+
+                    _db.MarketCollectionBatches.Add(batch);
+                    await _db.SaveChangesAsync(token);
+
                     foreach (var snapshot in snapshots)
                         snapshot.CollectionBatchId = batch.Id;
-                    var snapshotTimer = Stopwatch.StartNew();
-                    int inserted = await _writer
-                        .InsertSnapshotsAsync(snapshots, token);
+                    snapshotTimer.Start();
+                    inserted = await _writer
+                        .InsertSnapshotsAsync(sqliteTransaction, snapshots, token);
                     snapshotTimer.Stop();
-                    var aggregateTimer = Stopwatch.StartNew();
-                    int affected = await _writer
-                        .UpsertAggregatesAsync(aggregates, token);
+
+                    token.ThrowIfCancellationRequested();
+                    if (_environment.IsDevelopment() &&
+                        _configuration.GetValue<bool>("MarketCollector:SimulateFailureAfterSnapshots"))
+                    {
+                        LogCollectionOutcome(() => _logger.LogWarning(
+                            "Simulating market ingestion failure after snapshot insertion for batch {BatchId}.",
+                            batch.Id));
+                        throw new InvalidOperationException(
+                            "Simulated market ingestion failure after snapshot insertion.");
+                    }
+
+                    aggregateTimer.Start();
+                    affected = await _writer
+                        .UpsertAggregatesAsync(sqliteTransaction, aggregates, token);
                     aggregateTimer.Stop();
                     batch.Status = CollectionStatus.Completed;
                     batch.CompletedAtUtc = DateTime.UtcNow;
                     batch.ItemsCollected = inserted;
 
                     await _db.SaveChangesAsync(token);
-
-                    _logger.LogInformation(
-                        "GE ingestion {BatchId}: " +
-                        "{Items} items, {Snapshots} snapshots, " +
-                        "{Aggregates} aggregate writes.",
-                        batch.Id,
-                        itemIds.Count,
-                        inserted,
-                        affected);
-
-                    totalTimer.Stop();
-
-                    _logger.LogInformation(
-                        "GE ingestion performance | " +
-                        "Fetch={FetchMs}ms | " +
-                        "Metadata={MetadataMs}ms | " +
-                        "Snapshots={SnapshotMs}ms | " +
-                        "Aggregates={AggregateMs}ms | " +
-                        "Total={TotalMs}ms | " +
-                        "Snapshot candidates={Candidates} | " +
-                        "Snapshots inserted={Inserted}",
-                        fetchTimer.ElapsedMilliseconds,
-                        metadataTimer.ElapsedMilliseconds,
-                        snapshotTimer.ElapsedMilliseconds,
-                        aggregateTimer.ElapsedMilliseconds,
-                        totalTimer.ElapsedMilliseconds,
-                        snapshots.Count,
-                        inserted);
-
-                    return new MarketIngestionResult(
-                        batch.Id,
-                        itemIds.Count,
-                        inserted,
-                        affected,
-                        batch.CompletedAtUtc.Value);
+                    await transaction.CommitAsync(token);
                 }
                 catch (Exception ex)
                 {
-                    batch.Status = CollectionStatus.Failed;
-                    batch.CompletedAtUtc = DateTime.UtcNow;
-                    batch.ErrorMessage = ex.Message.Length > 4000
-                        ? ex.Message[..4000]
-                        : ex.Message;
-
-                    try
-                    {
-                        await _db.SaveChangesAsync(
-                            CancellationToken.None);
-                    }
-                    catch (Exception saveEx)
-                    {
-                        _logger.LogError(saveEx,
-                            "Could not mark batch {BatchId} failed.",
-                            batch.Id);
-                    }
-
+                    _db.Entry(batch).State = EntityState.Detached;
+                    LogCollectionOutcome(() => _logger.Log(
+                        ex is OperationCanceledException && token.IsCancellationRequested
+                            ? LogLevel.Information : LogLevel.Error,
+                        ex,
+                        "Market collection transaction raised an exception for attempt started at " +
+                        "{StartedAtUtc} (batch ID {BatchId}).",
+                        collectedAtUtc,
+                        batch.Id));
                     throw;
                 }
+
+                LogCollectionOutcome(() => _logger.LogInformation(
+                    "GE ingestion {BatchId}: " +
+                    "{Items} items, {Snapshots} snapshots, " +
+                    "{Aggregates} aggregate writes.",
+                    batch.Id,
+                    itemIds.Count,
+                    inserted,
+                    affected));
+
+                totalTimer.Stop();
+
+                LogCollectionOutcome(() => _logger.LogInformation(
+                    "GE ingestion performance | " +
+                    "Fetch={FetchMs}ms | " +
+                    "Metadata={MetadataMs}ms | " +
+                    "Snapshots={SnapshotMs}ms | " +
+                    "Aggregates={AggregateMs}ms | " +
+                    "Total={TotalMs}ms | " +
+                    "Snapshot candidates={Candidates} | " +
+                    "Snapshots inserted={Inserted}",
+                    fetchTimer.ElapsedMilliseconds,
+                    metadataTimer.ElapsedMilliseconds,
+                    snapshotTimer.ElapsedMilliseconds,
+                    aggregateTimer.ElapsedMilliseconds,
+                    totalTimer.ElapsedMilliseconds,
+                    snapshots.Count,
+                    inserted));
+
+                return new MarketIngestionResult(
+                    batch.Id,
+                    itemIds.Count,
+                    inserted,
+                    affected,
+                    batch.CompletedAtUtc!.Value);
             },
             ct);
+    }
+
+    private static void LogCollectionOutcome(Action log)
+    {
+        try
+        {
+            log();
+        }
+        catch (Exception)
+        {
+            // A failing logging provider must not change the collection outcome.
+        }
     }
 
     private async Task SynchronizeItemsAsync(

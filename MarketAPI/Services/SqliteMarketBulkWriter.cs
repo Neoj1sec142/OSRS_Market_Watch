@@ -1,35 +1,20 @@
 
 using MarketAPI.Models;
 using Microsoft.Data.Sqlite;
-using System.Data;
 
 namespace MarketAPI.Services;
 
 public sealed class SqliteMarketBulkWriter
 {
-    private readonly string _connectionString;
-
-    public SqliteMarketBulkWriter(IConfiguration config)
-    {
-        _connectionString =
-            config.GetConnectionString("MarketDb")
-            ?? throw new InvalidOperationException(
-                "Missing MarketDb connection string.");
-    }
-
     public async Task<int> InsertSnapshotsAsync(
+        SqliteTransaction transaction,
         IReadOnlyCollection<MarketPriceSnapshot> snapshots,
         CancellationToken ct = default)
     {
         if (snapshots.Count == 0)
             return 0;
 
-        await using var connection = await OpenAsync(ct);
-        await using var transaction =
-            (SqliteTransaction)await connection
-                .BeginTransactionAsync(ct);
-
-        await using var command = connection.CreateCommand();
+        await using var command = transaction.Connection!.CreateCommand();
         command.Transaction = transaction;
 
         command.CommandText = """
@@ -106,23 +91,18 @@ public sealed class SqliteMarketBulkWriter
             inserted += await command.ExecuteNonQueryAsync(ct);
         }
 
-        await transaction.CommitAsync(ct);
         return inserted;
     }
 
     public async Task<int> UpsertAggregatesAsync(
+        SqliteTransaction transaction,
         IReadOnlyCollection<MarketPriceAggregate> aggregates,
         CancellationToken ct = default)
     {
         if (aggregates.Count == 0)
             return 0;
 
-        await using var connection = await OpenAsync(ct);
-        await using var transaction =
-            (SqliteTransaction)await connection
-                .BeginTransactionAsync(ct);
-
-        await using var command = connection.CreateCommand();
+        await using var command = transaction.Connection!.CreateCommand();
         command.Transaction = transaction;
 
         command.CommandText = """
@@ -209,37 +189,7 @@ public sealed class SqliteMarketBulkWriter
             affected += await command.ExecuteNonQueryAsync(ct);
         }
 
-        await transaction.CommitAsync(ct);
         return affected;
-    }
-
-    private async Task<SqliteConnection> OpenAsync(
-        CancellationToken ct)
-    {
-        var connection = new SqliteConnection(_connectionString);
-
-        try
-        {
-            await connection.OpenAsync(ct);
-
-            await using var command = connection.CreateCommand();
-
-            command.CommandText = """
-                PRAGMA synchronous = NORMAL;
-                PRAGMA cache_size = -32768;
-                PRAGMA temp_store = MEMORY;
-                PRAGMA wal_autocheckpoint = 1000;
-                """;
-
-            await command.ExecuteNonQueryAsync(ct);
-
-            return connection;
-        }
-        catch
-        {
-            await connection.DisposeAsync();
-            throw;
-        }
     }
 
     private static object DbValue(object? value)
